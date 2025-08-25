@@ -3,6 +3,7 @@ const express = require('express')
 const busboy = require('busboy')
 const axios = require('axios')
 const pg = require('pg')
+const crypto = require('crypto')
 
 const imageExtractor = require('./image-extractor.js')
 
@@ -362,12 +363,15 @@ app.get('/:phoneNumber', async (req, res) => {
 	res.end()
 })
 
-app.listen(PORT, (err) => {
-	if (err) {
-		throw err
-	}
-	console.log('listening on ' + PORT)
-})
+// Only start server if this file is run directly (not imported for testing)
+if (require.main === module) {
+	app.listen(PORT, (err) => {
+		if (err) {
+			throw err
+		}
+		console.log('listening on ' + PORT)
+	})
+}
 
 function capitalize(string) {
 	return string.charAt(0).toUpperCase() + string.slice(1)
@@ -460,4 +464,13 @@ async function findBestMatchingCar(phoneNumber, newMileage) {
 	}
 
 	return closestCar.carId
+}
+
+
+module.exports = {
+	app,
+	findBestMatchingCar,
+	capitalize,
+	numberWithCommas,
+	formatPhoneNumber
 }
