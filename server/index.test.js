@@ -111,28 +111,28 @@ describe('Server endpoints', () => {
 			)
 		})
 
-		// it('should match odometer with existing pump', async () => {
-		// 	imageExtractor.classify.mockResolvedValue('ODOMETER')
-		// 	imageExtractor.extractMileage.mockResolvedValue(125500)
+	// 	it('should match odometer with existing pump', async () => {
+	// 		imageExtractor.classify.mockResolvedValue('ODOMETER')
+	// 		imageExtractor.extractMileage.mockResolvedValue(125500)
 			
-		// 	// Mock existing unbound pump
-		// 	mockQuery.mockResolvedValueOnce({
-		// 		rows: [{ id: 'pump-123', car_id: 'car-456' }]
-		// 	})
-		// 	// Mock successful inserts/updates
-		// 	mockQuery.mockResolvedValue({ rows: [] })
+	// 		// Mock existing unbound pump
+	// 		mockQuery.mockResolvedValueOnce({
+	// 			rows: [{ id: 'pump-123', car_id: 'car-456' }]
+	// 		})
+	// 		// Mock successful inserts/updates
+	// 		mockQuery.mockResolvedValue({ rows: [] })
 
-		// 	const findBestMatchingCarSpy = jest.spyOn(require('./index'), 'findBestMatchingCar')
-		// 		.mockResolvedValue('car-456')
+	// 		const findBestMatchingCarSpy = jest.spyOn(require('./index'), 'findBestMatchingCar')
+	// 			.mockResolvedValue('car-456')
 
-		// 	const response = await request(app)
-		// 		.post('/webhooks/twilio')
-		// 		.send(mockTwilioPayload)
+	// 		const response = await request(app)
+	// 			.post('/webhooks/twilio')
+	// 			.send(mockTwilioPayload)
 
-		// 	expect(response.status).toBe(200)
-		// 	expect(response.text).toContain('Matched odometer with the pump')
-		// 	expect(mockQuery).toHaveBeenCalledTimes(3) // SELECT + INSERT + UPDATE
-		// })
+	// 		expect(response.status).toBe(200)
+	// 		expect(response.text).toContain('Matched odometer with the pump')
+	// 		expect(mockQuery).toHaveBeenCalledTimes(3) // SELECT + INSERT + UPDATE
+	// 	})
 	// })
 
 	// describe('GET /:phoneNumber', () => {
