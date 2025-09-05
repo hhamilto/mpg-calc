@@ -95,7 +95,7 @@ app.post('/webhooks/twilio', async (req, res) => {
 			smsResponseMessageText =
 				'Thanks for the odometer pic, send the pump!'
 		} else {
-			const [{ id: pump_image_id, car_id: car_id }] = rows.rows
+			const [{id: pump_image_id}] = rows.rows
 			// TODO txn
 			const fueling_id = crypto.randomUUID()
 			let result = await pool.query(
@@ -106,7 +106,7 @@ app.post('/webhooks/twilio', async (req, res) => {
 
 			result = await pool.query(
 				'UPDATE images SET fueling_id = $1, car_id = $2 WHERE id = $3',
-				[fueling_id, car_id, pump_image_id]
+				[fueling_id, carId, pump_image_id]
 			)
 			console.log(result)
 			smsResponseMessageText = `Matched odometer with the pump, view results at https://textmpg.com/${req.body.From}`
@@ -180,7 +180,7 @@ app.get('/', async (req, res) => {
 				Track you gas mileage by texting pictures of your odometer and gas pump after you fill up!
 			</p>
 			<p>
-				Text START to  (906) 256-6929 to begin.
+				Text START to (906) 256-6929 to begin.
 			</p>
 			<p>
 				© 2025 textMPG

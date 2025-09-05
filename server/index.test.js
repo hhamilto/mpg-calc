@@ -111,6 +111,63 @@ describe('Server endpoints', () => {
 			)
 		})
 
+		it('should assign the same car_id to both pump and odometer when pump comes first', async () => {
+			// Step 1: Submit pump image first
+			imageExtractor.classify.mockResolvedValueOnce('PUMP')
+			imageExtractor.extractGallons.mockResolvedValueOnce(12.5)
+
+			// Mock: no unbound odometers found
+			mockQuery.mockResolvedValueOnce({ rows: [] })
+			// Mock: insert pump record succeeds
+			mockQuery.mockResolvedValueOnce({ rowCount: 1 })
+
+			await request(app)
+				.post('/webhooks/twilio')
+				.send(mockTwilioPayload)
+				.expect(200)
+
+			// Verify pump was inserted without car_id
+			expect(mockQuery).toHaveBeenCalledWith(
+				'INSERT INTO images (class, gallons, phone_number) VALUES ($1, $2, $3)',
+				['pump', 12.5, '+15551234567']
+			)
+
+			// Step 2: Submit odometer image
+			jest.clearAllMocks()
+
+			imageExtractor.classify.mockResolvedValueOnce('ODOMETER')
+			imageExtractor.extractMileage.mockResolvedValueOnce(50000)
+
+			const expectedCarId = 123
+			// Mock findBestMatchingCar - single car scenario
+			mockQuery.mockResolvedValueOnce({ rows: [{ id: expectedCarId }] })
+
+			// Mock: find unbound pump (this is the bug scenario)
+			mockQuery.mockResolvedValueOnce({
+				rows: [{ id: 456, car_id: null }]
+			})
+			// Mock: insert odometer record
+			mockQuery.mockResolvedValueOnce({ rowCount: 1 })
+			// Mock: update pump record
+			mockQuery.mockResolvedValueOnce({ rowCount: 1 })
+
+			await request(app)
+				.post('/webhooks/twilio')
+				.send(mockTwilioPayload)
+				.expect(200)
+
+			// Verify odometer was inserted with correct car_id
+			expect(mockQuery).toHaveBeenCalledWith(
+				'INSERT INTO images (class, mileage, fueling_id, phone_number, car_id) VALUES ($1, $2, $3, $4, $5)',
+				['odometer', 50000, expect.any(String), '+15551234567', expectedCarId]
+			)
+
+			expect(mockQuery).toHaveBeenCalledWith(
+				'UPDATE images SET fueling_id = $1, car_id = $2 WHERE id = $3',
+				[expect.any(String), expectedCarId, 456]
+			)
+		})
+
 	// 	it('should match odometer with existing pump', async () => {
 	// 		imageExtractor.classify.mockResolvedValue('ODOMETER')
 	// 		imageExtractor.extractMileage.mockResolvedValue(125500)
