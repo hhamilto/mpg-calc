@@ -36,6 +36,35 @@ const app = express()
 app.use(express.json())
 app.use(express.urlencoded({ extended: false }))
 
+async function fetchMediaWithRetry(url, auth, maxRetries = 3) {
+	for (let attempt = 1; attempt <= maxRetries; attempt++) {
+		try {
+			const response = await axios.request({
+				method: 'get',
+				url: url,
+				auth: auth,
+				responseType: 'arraybuffer',
+			})
+			return response
+		} catch (error) {
+			console.error(
+				`Attempt ${attempt}/${maxRetries} failed to fetch media from ${url}:`,
+				error.message
+			)
+			if (attempt === maxRetries) {
+				console.error(
+					`Failed to fetch media after ${maxRetries} attempts, giving up`
+				)
+				return null
+			}
+			// Wait a bit before retrying (exponential backoff)
+			await new Promise((resolve) =>
+				setTimeout(resolve, Math.pow(2, attempt) * 100)
+			)
+		}
+	}
+}
+
 app.get('/foo', (req, res) => {
 	res.write('Hiiiii')
 	res.end()
@@ -56,15 +85,24 @@ app.post('/webhooks/twilio', async (req, res) => {
 	}
 	// XXX filter by mime type here for "security"
 	console.log(req.body)
-	const response = await axios.request({
-		method: 'get',
-		url: req.body.MediaUrl0,
-		auth: {
-			username: TWILIO_ACCOUNT_SID,
-			password: TWILIO_API_TOKEN,
-		},
-		responseType: 'arraybuffer',
+	const response = await fetchMediaWithRetry(req.body.MediaUrl0, {
+		username: TWILIO_ACCOUNT_SID,
+		password: TWILIO_API_TOKEN,
 	})
+
+	if (!response) {
+		console.error('Failed to fetch media, sending error response to user')
+		res.status(200)
+		res.setHeader('Content-Type', 'text/html')
+		res.write(`
+		<?xml version="1.0" encoding="UTF-8"?>
+		<Response>
+		    <Message>Sorry, we couldn't retrieve your image. Please try again.</Message>
+		</Response>`)
+		res.end()
+		return
+	}
+
 	const base64Image = response.data.toString('base64')
 	const image_url = `data:image/jpeg;base64,${base64Image}`
 
