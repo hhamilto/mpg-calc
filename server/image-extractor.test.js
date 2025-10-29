@@ -10,7 +10,6 @@ const imageExtractor = require('./image-extractor')
 
 jest.mock('axios')
 
-
 describe('image-extractor', () => {
 	const mockImageUrl = 'https://example.com/image.jpg'
 
@@ -134,7 +133,14 @@ describe('image-extractor', () => {
 		it('should strip all non-numeric characters', async () => {
 			axios.request.mockResolvedValue({
 				data: {
-					choices: [{ message: { content: 'The odometer shows 67,890.5 miles total' } }],
+					choices: [
+						{
+							message: {
+								content:
+									'The odometer shows 67,890.5 miles total',
+							},
+						},
+					],
 				},
 			})
 

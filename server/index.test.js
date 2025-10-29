@@ -25,7 +25,13 @@ const mockPool = {
 }
 pg.Pool.mockImplementation(() => mockPool)
 
-const { app, findBestMatchingCar, capitalize, numberWithCommas, formatPhoneNumber } = require('./index')
+const {
+	app,
+	findBestMatchingCar,
+	capitalize,
+	numberWithCommas,
+	formatPhoneNumber,
+} = require('./index')
 
 describe('Server endpoints', () => {
 	beforeEach(() => {
@@ -35,7 +41,7 @@ describe('Server endpoints', () => {
 	describe('GET /foo', () => {
 		it('should return "Hiiiii"', async () => {
 			const response = await request(app).get('/foo')
-			
+
 			expect(response.status).toBe(200)
 			expect(response.text).toBe('Hiiiii')
 		})
@@ -44,7 +50,7 @@ describe('Server endpoints', () => {
 	describe('GET /', () => {
 		it('should return homepage HTML', async () => {
 			const response = await request(app).get('/')
-			
+
 			expect(response.status).toBe(200)
 			expect(response.text).toContain('Track you gas mileage')
 			expect(response.text).toContain('(906) 256-6929')
@@ -54,13 +60,13 @@ describe('Server endpoints', () => {
 	describe('POST /webhooks/twilio', () => {
 		const mockTwilioPayload = {
 			From: '+15551234567',
-			MediaUrl0: 'https://api.twilio.com/image.jpg'
+			MediaUrl0: 'https://api.twilio.com/image.jpg',
 		}
 
 		beforeEach(() => {
 			// Mock axios response for image download
 			axios.request.mockResolvedValue({
-				data: Buffer.from('fake-image-data')
+				data: Buffer.from('fake-image-data'),
 			})
 		})
 
@@ -68,11 +74,11 @@ describe('Server endpoints', () => {
 		// it('should process odometer image and create new record when no unbound pumps', async () => {
 		// 	imageExtractor.classify.mockResolvedValue('ODOMETER')
 		// 	imageExtractor.extractMileage.mockResolvedValue(125432.7)
-			
+
 		// 	// Mock findBestMatchingCar to return a car ID
 		// 	jest.spyOn(require('./index'), 'findBestMatchingCar')
 		// 		.mockResolvedValueOnce('car-123')
-			
+
 		// 	// Mock no unbound pumps found
 		// 	mockQuery.mockResolvedValueOnce({ rows: [] })
 		// 	// Mock successful insert
@@ -89,7 +95,7 @@ describe('Server endpoints', () => {
 		it('should process pump image and create new record when no unbound odometers', async () => {
 			imageExtractor.classify.mockResolvedValue('PUMP')
 			imageExtractor.extractGallons.mockResolvedValue(12.45)
-			
+
 			// Mock no unbound odometers found
 			mockQuery.mockResolvedValueOnce({ rows: [] })
 			// Mock successful insert
@@ -100,7 +106,9 @@ describe('Server endpoints', () => {
 				.send(mockTwilioPayload)
 
 			expect(response.status).toBe(200)
-			expect(response.text).toContain('Thanks for the pump pic 😉 send the odometer!')
+			expect(response.text).toContain(
+				'Thanks for the pump pic 😉 send the odometer!'
+			)
 			expect(mockQuery).toHaveBeenCalledWith(
 				"SELECT id, car_id FROM images WHERE class = 'odometer' AND fueling_id IS NULL AND phone_number = $1 ORDER BY inserted_at desc LIMIT 1",
 				['+15551234567']
@@ -144,7 +152,7 @@ describe('Server endpoints', () => {
 
 			// Mock: find unbound pump (this is the bug scenario)
 			mockQuery.mockResolvedValueOnce({
-				rows: [{ id: 456, car_id: null }]
+				rows: [{ id: 456, car_id: null }],
 			})
 			// Mock: insert odometer record
 			mockQuery.mockResolvedValueOnce({ rowCount: 1 })
@@ -159,7 +167,13 @@ describe('Server endpoints', () => {
 			// Verify odometer was inserted with correct car_id
 			expect(mockQuery).toHaveBeenCalledWith(
 				'INSERT INTO images (class, mileage, fueling_id, phone_number, car_id) VALUES ($1, $2, $3, $4, $5)',
-				['odometer', 50000, expect.any(String), '+15551234567', expectedCarId]
+				[
+					'odometer',
+					50000,
+					expect.any(String),
+					'+15551234567',
+					expectedCarId,
+				]
 			)
 
 			expect(mockQuery).toHaveBeenCalledWith(
@@ -168,85 +182,85 @@ describe('Server endpoints', () => {
 			)
 		})
 
-	// 	it('should match odometer with existing pump', async () => {
-	// 		imageExtractor.classify.mockResolvedValue('ODOMETER')
-	// 		imageExtractor.extractMileage.mockResolvedValue(125500)
-			
-	// 		// Mock existing unbound pump
-	// 		mockQuery.mockResolvedValueOnce({
-	// 			rows: [{ id: 'pump-123', car_id: 'car-456' }]
-	// 		})
-	// 		// Mock successful inserts/updates
-	// 		mockQuery.mockResolvedValue({ rows: [] })
+		// 	it('should match odometer with existing pump', async () => {
+		// 		imageExtractor.classify.mockResolvedValue('ODOMETER')
+		// 		imageExtractor.extractMileage.mockResolvedValue(125500)
 
-	// 		const findBestMatchingCarSpy = jest.spyOn(require('./index'), 'findBestMatchingCar')
-	// 			.mockResolvedValue('car-456')
+		// 		// Mock existing unbound pump
+		// 		mockQuery.mockResolvedValueOnce({
+		// 			rows: [{ id: 'pump-123', car_id: 'car-456' }]
+		// 		})
+		// 		// Mock successful inserts/updates
+		// 		mockQuery.mockResolvedValue({ rows: [] })
 
-	// 		const response = await request(app)
-	// 			.post('/webhooks/twilio')
-	// 			.send(mockTwilioPayload)
+		// 		const findBestMatchingCarSpy = jest.spyOn(require('./index'), 'findBestMatchingCar')
+		// 			.mockResolvedValue('car-456')
 
-	// 		expect(response.status).toBe(200)
-	// 		expect(response.text).toContain('Matched odometer with the pump')
-	// 		expect(mockQuery).toHaveBeenCalledTimes(3) // SELECT + INSERT + UPDATE
-	// 	})
-	// })
+		// 		const response = await request(app)
+		// 			.post('/webhooks/twilio')
+		// 			.send(mockTwilioPayload)
 
-	// describe('GET /:phoneNumber', () => {
-	// 	it('should return 404 for empty phone number', async () => {
-	// 		const response = await request(app).get('/')
-			
-	// 		expect(response.status).toBe(200) // This is the homepage, not the phone number endpoint
-	// 	})
+		// 		expect(response.status).toBe(200)
+		// 		expect(response.text).toContain('Matched odometer with the pump')
+		// 		expect(mockQuery).toHaveBeenCalledTimes(3) // SELECT + INSERT + UPDATE
+		// 	})
+		// })
 
-	// 	it('should return 404 when no data found', async () => {
-	// 		mockQuery
-	// 			.mockResolvedValueOnce({ rows: [] }) // First query
-	// 			.mockResolvedValueOnce({ rows: [] }) // Second query
+		// describe('GET /:phoneNumber', () => {
+		// 	it('should return 404 for empty phone number', async () => {
+		// 		const response = await request(app).get('/')
 
-	// 		const response = await request(app).get('/15551234567')
-			
-	// 		expect(response.status).toBe(404)
-	// 		expect(response.text).toContain('Unable to find mileage for 15551234567')
-	// 	})
+		// 		expect(response.status).toBe(200) // This is the homepage, not the phone number endpoint
+		// 	})
 
-	// 	it('should display mileage data when found', async () => {
-	// 		const mockData = [
-	// 			{
-	// 				id: 1,
-	// 				class: 'pump',
-	// 				mileage: null,
-	// 				gallons: 12.5,
-	// 				fueling_id: 'fuel-123',
-	// 				phone_number: '+15551234567',
-	// 				car_id: 'car-456',
-	// 				make: 'Toyota',
-	// 				model: 'Camry',
-	// 				year: 2020
-	// 			},
-	// 			{
-	// 				id: 2,
-	// 				class: 'odometer',
-	// 				mileage: 125000,
-	// 				gallons: null,
-	// 				fueling_id: 'fuel-123',
-	// 				phone_number: '+15551234567',
-	// 				car_id: 'car-456',
-	// 				make: 'Toyota',
-	// 				model: 'Camry',
-	// 				year: 2020
-	// 			}
-	// 		]
+		// 	it('should return 404 when no data found', async () => {
+		// 		mockQuery
+		// 			.mockResolvedValueOnce({ rows: [] }) // First query
+		// 			.mockResolvedValueOnce({ rows: [] }) // Second query
 
-	// 		mockQuery.mockResolvedValueOnce({ rows: mockData })
+		// 		const response = await request(app).get('/15551234567')
 
-	// 		const response = await request(app).get('/15551234567')
-			
-	// 		expect(response.status).toBe(200)
-	// 		expect(response.text).toContain('Mileage Report')
-	// 		expect(response.text).toContain('2020 Toyota Camry')
-	// 		expect(response.text).toContain('(555) 123-4567')
-	// 	})
+		// 		expect(response.status).toBe(404)
+		// 		expect(response.text).toContain('Unable to find mileage for 15551234567')
+		// 	})
+
+		// 	it('should display mileage data when found', async () => {
+		// 		const mockData = [
+		// 			{
+		// 				id: 1,
+		// 				class: 'pump',
+		// 				mileage: null,
+		// 				gallons: 12.5,
+		// 				fueling_id: 'fuel-123',
+		// 				phone_number: '+15551234567',
+		// 				car_id: 'car-456',
+		// 				make: 'Toyota',
+		// 				model: 'Camry',
+		// 				year: 2020
+		// 			},
+		// 			{
+		// 				id: 2,
+		// 				class: 'odometer',
+		// 				mileage: 125000,
+		// 				gallons: null,
+		// 				fueling_id: 'fuel-123',
+		// 				phone_number: '+15551234567',
+		// 				car_id: 'car-456',
+		// 				make: 'Toyota',
+		// 				model: 'Camry',
+		// 				year: 2020
+		// 			}
+		// 		]
+
+		// 		mockQuery.mockResolvedValueOnce({ rows: mockData })
+
+		// 		const response = await request(app).get('/15551234567')
+
+		// 		expect(response.status).toBe(200)
+		// 		expect(response.text).toContain('Mileage Report')
+		// 		expect(response.text).toContain('2020 Toyota Camry')
+		// 		expect(response.text).toContain('(555) 123-4567')
+		// 	})
 	})
 })
 
@@ -286,7 +300,7 @@ describe('Server endpoints', () => {
 // 		})
 
 // 		const result = await findBestMatchingCar('+15551234567', 125000)
-		
+
 // 		expect(result).toBe(1)
 // 	})
 
@@ -302,14 +316,14 @@ describe('Server endpoints', () => {
 // 		mockQuery.mockResolvedValueOnce({
 // 			rows: [{ id: 'car-1' }, { id: 'car-2' }]
 // 		})
-		
+
 // 		// Mock last odometer readings for each car
 // 		mockQuery
 // 			.mockResolvedValueOnce({ rows: [{ mileage: 120000 }] }) // car-1: 5000 miles away
 // 			.mockResolvedValueOnce({ rows: [{ mileage: 124500 }] }) // car-2: 500 miles away
 
 // 		const result = await findBestMatchingCar('+15551234567', 125000)
-		
+
 // 		expect(result).toBe('car-2') // Closer match
 // 	})
 // })

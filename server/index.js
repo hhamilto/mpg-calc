@@ -95,7 +95,7 @@ app.post('/webhooks/twilio', async (req, res) => {
 			smsResponseMessageText =
 				'Thanks for the odometer pic, send the pump!'
 		} else {
-			const [{id: pump_image_id}] = rows.rows
+			const [{ id: pump_image_id }] = rows.rows
 			// TODO txn
 			const fueling_id = crypto.randomUUID()
 			let result = await pool.query(
@@ -240,6 +240,7 @@ app.get('/:phoneNumber', async (req, res) => {
 			return {
 				mileage: image1.mileage || image2.mileage,
 				gallons: image1.gallons || image2.gallons,
+				inserted_at: image1.inserted_at || image2.inserted_at,
 				type: 'fueling',
 			}
 		})
@@ -284,6 +285,27 @@ app.get('/:phoneNumber', async (req, res) => {
 		<script src="https://cdn.tailwindcss.com"></script>
 		<script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
 		<meta name="viewport" content="width=device-width, initial-scale=1.0">
+		<script>
+			function formatTimestamp(timestamp) {
+				if (!timestamp) return '';
+				const date = new Date(timestamp);
+				return date.toLocaleDateString('en-US', {
+					year: 'numeric',
+					month: 'short',
+					day: 'numeric',
+					hour: 'numeric',
+					minute: '2-digit',
+					hour12: true,
+				});
+			}
+
+			// Format all timestamps after DOM loads
+			document.addEventListener('DOMContentLoaded', function() {
+				document.querySelectorAll('[data-timestamp]').forEach(function(el) {
+					el.textContent = formatTimestamp(el.getAttribute('data-timestamp'));
+				});
+			});
+		</script>
 		</head>
 		<body>
 		<div class="m-4">
@@ -298,7 +320,7 @@ app.get('/:phoneNumber', async (req, res) => {
 			.join(' ')
 
 		res.write(`
-		<div x-data="{ open: ${carIndex === 0 ? 'true' : 'false'} }" class="m-4 border border-slate-200 rounded-lg">
+		<div x-data="{ open: false }" class="m-4 border border-slate-200 rounded-lg">
 			<div class="bg-slate-50 p-4 cursor-pointer" @click="open = !open">
 				<div class="flex items-center justify-between">
 					<h2 class="text-lg font-medium">
@@ -342,7 +364,7 @@ app.get('/:phoneNumber', async (req, res) => {
 				</div><div>${capitalize(event.type)}<br/>`)
 			if (event.type == 'fueling') {
 				res.write(
-					`<span class="text-slate-500">Gallons: ${event.gallons} &bull; Odo: ${numberWithCommas(event.mileage)}</span>`
+					`<span class="text-slate-500">Gallons: ${event.gallons} &bull; Odo: ${numberWithCommas(event.mileage)}</span><br/><span class="text-slate-400 text-sm" data-timestamp="${event.inserted_at}"></span>`
 				)
 			} else if (event.type == 'segment') {
 				res.write(
@@ -417,6 +439,7 @@ function formatPhoneNumber(phoneNumberString) {
 	return null
 }
 
+
 async function findBestMatchingCar(phoneNumber, newMileage) {
 	// Get all cars for this phone number
 	const carsResult = await pool.query(
@@ -466,11 +489,10 @@ async function findBestMatchingCar(phoneNumber, newMileage) {
 	return closestCar.carId
 }
 
-
 module.exports = {
 	app,
 	findBestMatchingCar,
 	capitalize,
 	numberWithCommas,
-	formatPhoneNumber
+	formatPhoneNumber,
 }
