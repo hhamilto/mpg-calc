@@ -1,5 +1,7 @@
 #! /bin/bash
 
+set -euo pipefail
+
 # shellcheck disable=SC2164
 cd "$(dirname "$0")"
 
@@ -11,9 +13,17 @@ tar --exclude='.git' -zcvf server.tgz server
 
 scp server.tgz root@143.198.190.93:~
 
-ssh root@143.198.190.93 << EOF
-rm server.old -rf
-mv server server.old || true
-tar -zxvf server.tgz server
-sudo systemctl restart mpg-calc.service
+# Runs as root, but the service itself runs as mpgcalc (see
+# server/deploy/mpg-calc.service). One-time host setup is in notes.md and must
+# be done before the first deploy to this path.
+ssh root@143.198.190.93 << 'EOF'
+set -euo pipefail
+mkdir -p /opt/mpg-calc
+cd /opt/mpg-calc
+rm -rf server.old
+mv server server.old 2>/dev/null || true
+tar -zxvf ~/server.tgz server
+chown -R mpgcalc:mpgcalc /opt/mpg-calc/server
+systemctl restart mpg-calc.service
+systemctl --no-pager --lines=0 status mpg-calc.service
 EOF

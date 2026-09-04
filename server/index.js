@@ -31,21 +31,127 @@ const pool = new pg.Pool({
 	connectionTimeoutMillis: 2000,
 })
 
+// Base URL Twilio was configured to POST to, e.g. 'https://api.textmpg.com'. Twilio
+// signs the exact URL it requested, so behind a proxy req.protocol/req.get('host')
+// can disagree with it and every signature fails. Set this in production.
+const TWILIO_WEBHOOK_BASE_URL = process.env['TWILIO_WEBHOOK_BASE_URL'] || ''
+
+// Twilio only ever hands us media on this host. Anything else is someone else's
+// server, and we attach our account credentials to this request.
+const TWILIO_MEDIA_HOST = 'api.twilio.com'
+
 const app = express()
 
 app.use(express.json())
 app.use(express.urlencoded({ extended: false }))
 
+// https://www.twilio.com/docs/usage/security#validating-requests
+function twilioSignatureFor(authToken, url, params) {
+	let data = url
+	for (const key of Object.keys(params).sort()) {
+		data += key + params[key]
+	}
+	return crypto
+		.createHmac('sha1', authToken)
+		.update(Buffer.from(data, 'utf-8'))
+		.digest('base64')
+}
+
+function webhookUrlFor(req) {
+	if (TWILIO_WEBHOOK_BASE_URL) {
+		return TWILIO_WEBHOOK_BASE_URL.replace(/\/+$/, '') + req.originalUrl
+	}
+	return `${req.protocol}://${req.get('host')}${req.originalUrl}`
+}
+
+function isValidTwilioRequest(req) {
+	const signature = req.get('X-Twilio-Signature')
+	const url = webhookUrlFor(req)
+	if (!signature) {
+		console.error(
+			`Webhook has no X-Twilio-Signature header. Would have validated against: ${url}`
+		)
+		return false
+	}
+	const expected = twilioSignatureFor(TWILIO_API_TOKEN, url, req.body || {})
+	const a = Buffer.from(signature)
+	const b = Buffer.from(expected)
+	// timingSafeEqual throws on a length mismatch, so check that first
+	const valid = a.length === b.length && crypto.timingSafeEqual(a, b)
+	if (!valid) {
+		// The URL below must match the webhook URL in the Twilio console byte
+		// for byte. Token length catches whitespace/CRLF picked up when pasting
+		// into EnvironmentFile; a real Twilio auth token is 32 hex chars.
+		console.error(
+			'Twilio signature mismatch.',
+			`validated_url=${url}`,
+			`params=${Object.keys(req.body || {})
+				.sort()
+				.join(',')}`,
+			`auth_token_length=${TWILIO_API_TOKEN.length}`
+		)
+	}
+	return valid
+}
+
+function isAllowedMediaUrl(url) {
+	if (typeof url !== 'string' || url === '') {
+		return false
+	}
+	try {
+		const parsed = new URL(url)
+		return (
+			parsed.protocol === 'https:' &&
+			parsed.hostname === TWILIO_MEDIA_HOST
+		)
+	} catch {
+		return false
+	}
+}
+
+// Twilio's Media resource redirects to a pre-signed CDN URL that needs no auth.
+// axios would replay our credentials to whatever that redirect names, so follow
+// it by hand and drop the auth on the way.
+async function fetchMedia(url, auth, maxRedirects = 3) {
+	let response = await axios.request({
+		method: 'get',
+		url: url,
+		auth: auth,
+		responseType: 'arraybuffer',
+		maxRedirects: 0,
+		validateStatus: (status) => status < 400,
+	})
+	for (let hop = 0; response.status >= 300 && hop < maxRedirects; hop++) {
+		const location = response.headers['location']
+		if (!location) {
+			throw new Error(
+				`Media redirect ${response.status} with no Location`
+			)
+		}
+		response = await axios.request({
+			method: 'get',
+			url: new URL(location, url).toString(),
+			responseType: 'arraybuffer',
+			maxRedirects: 0,
+			validateStatus: (status) => status < 400,
+		})
+	}
+	if (response.status >= 300) {
+		throw new Error('Too many media redirects')
+	}
+	return response
+}
+
 async function fetchMediaWithRetry(url, auth, maxRetries = 3) {
+	if (!isAllowedMediaUrl(url)) {
+		console.error(
+			`Refusing to fetch media from disallowed URL: ${JSON.stringify(url)}`
+		)
+		return null
+	}
 	for (let attempt = 1; attempt <= maxRetries; attempt++) {
 		try {
-			const response = await axios.request({
-				method: 'get',
-				url: url,
-				auth: auth,
-				responseType: 'arraybuffer',
-			})
-			return response
+			return await fetchMedia(url, auth)
 		} catch (error) {
 			console.error(
 				`Attempt ${attempt}/${maxRetries} failed to fetch media from ${url}:`,
@@ -65,12 +171,253 @@ async function fetchMediaWithRetry(url, auth, maxRetries = 3) {
 	}
 }
 
+// Pairing writes two rows that must land together: a new image carrying the
+// fueling_id, and the existing opposite-class image updated to match. If only
+// one lands, that fueling_id is orphaned and the report page can never render
+// it. pool.query() takes an arbitrary connection each call, so the pair needs
+// an explicit transaction on one client.
+async function withTransaction(fn) {
+	const client = await pool.connect()
+	try {
+		await client.query('BEGIN')
+		const result = await fn(client)
+		await client.query('COMMIT')
+		return result
+	} catch (error) {
+		try {
+			await client.query('ROLLBACK')
+		} catch (rollbackError) {
+			console.error('Rollback failed:', rollbackError.message)
+		}
+		throw error
+	} finally {
+		client.release()
+	}
+}
+
+function escapeXml(text) {
+	return String(text)
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+}
+
+function sendTwiml(res, message) {
+	res.status(200)
+	// TwiML is XML, not HTML, and the declaration must be the very first byte
+	res.setHeader('Content-Type', 'text/xml')
+	res.end(
+		`<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n    <Message>${escapeXml(message)}</Message>\n</Response>`
+	)
+}
+
 app.get('/foo', (req, res) => {
 	res.write('Hiiiii')
 	res.end()
 })
 
 app.post('/webhooks/twilio', async (req, res) => {
+	// Do this before anything else: an unsigned request is not from Twilio, and
+	// everything below it either forwards the body, logs it, or spends money.
+	if (!isValidTwilioRequest(req)) {
+		console.error(
+			'Rejected webhook with missing or invalid Twilio signature'
+		)
+		res.status(403)
+		res.setHeader('Content-Type', 'text/plain')
+		res.write('Invalid Twilio signature')
+		res.end()
+		return
+	}
+	try {
+		await handleTwilioWebhook(req, res)
+	} catch (error) {
+		console.error('Error handling Twilio webhook:', error)
+		if (!res.headersSent) {
+			sendTwiml(
+				res,
+				'Sorry, something went wrong on our end. Please try again in a few minutes.'
+			)
+		}
+	}
+})
+
+// --- Texted corrections -----------------------------------------------------
+// A message with no image is treated as a correction to the most recent
+// reading, e.g. "12.5", "gallons 12.5", "mileage 50,321".
+
+// Generous upper bounds -- these exist to reject an OCR-scale typo or a
+// mistyped digit, not to police unusual vehicles.
+const MAX_MILEAGE = 2000000
+const MAX_GALLONS = 200
+
+const MILEAGE_WORDS = /\b(mileage|miles|mi|odometer|odo)\b/i
+const GALLONS_WORDS = /\b(gallons|gallon|gals|gal|gas|fuel)\b/i
+
+// Returns { field, value } where field is 'mileage', 'gallons', or null when
+// the text named neither and the value has to speak for itself. null overall
+// = not a correction at all.
+function parseCorrection(body) {
+	if (typeof body !== 'string') {
+		return null
+	}
+	const text = body.trim()
+	if (text === '') {
+		return null
+	}
+	// Strip thousands separators so "50,321" reads as one number
+	const match = text.replace(/(\d),(\d)/g, '$1$2').match(/-?\d+(?:\.\d+)?/)
+	if (!match) {
+		return null
+	}
+	const value = Number(match[0])
+	if (!Number.isFinite(value)) {
+		return null
+	}
+	let field = null
+	if (MILEAGE_WORDS.test(text)) {
+		field = 'mileage'
+	} else if (GALLONS_WORDS.test(text)) {
+		field = 'gallons'
+	}
+	return { field: field, value: value }
+}
+
+// Corrections target the most recent image of whichever class owns the field,
+// so "gallons 12.5" finds the last pump even if the odometer arrived after it.
+// Works out whether a bare number means gallons or mileage.
+//
+// Above a tank's capacity it can only be an odometer, and that needs no
+// lookup. Below it the number is genuinely ambiguous -- 150 could be a tank on
+// a big truck or the odometer of a car barely off the lot -- so fall back to
+// the user's own history. An odometer only ever climbs, which makes a previous
+// reading a hard floor for what can count as mileage.
+//
+// Read two and anchor on the second: corrections target the most recent
+// odometer, so that reading is precisely the one under suspicion. With only
+// one on file there is no trusted anchor, and a small number is far more
+// likely to be gallons than a first fill-up at single-digit mileage.
+async function inferField(phoneNumber, value) {
+	if (value > MAX_GALLONS) {
+		return 'mileage'
+	}
+	const rows = await pool.query(
+		'SELECT mileage FROM images WHERE phone_number = $1 AND class = $2 AND mileage IS NOT NULL ORDER BY inserted_at DESC LIMIT 2',
+		[phoneNumber, 'odometer']
+	)
+	if (rows.rows.length < 2) {
+		return 'gallons'
+	}
+	const previousReading = rows.rows[1].mileage
+	return value >= previousReading ? 'mileage' : 'gallons'
+}
+
+async function applyCorrection(phoneNumber, correction) {
+	const field =
+		correction.field || (await inferField(phoneNumber, correction.value))
+
+	if (field === 'mileage') {
+		const value = Math.floor(correction.value)
+		if (!(value >= 0 && value <= MAX_MILEAGE)) {
+			return { status: 'out-of-range', field: field }
+		}
+		return updateReading(phoneNumber, 'odometer', field, value)
+	}
+
+	const value = Math.round(correction.value * 1000) / 1000
+	if (!(value > 0 && value <= MAX_GALLONS)) {
+		return { status: 'out-of-range', field: field }
+	}
+	return updateReading(phoneNumber, 'pump', field, value)
+}
+
+async function updateReading(phoneNumber, imageClass, field, value) {
+	const rows = await pool.query(
+		'SELECT id, mileage, gallons FROM images WHERE phone_number = $1 AND class = $2 ORDER BY inserted_at DESC LIMIT 1',
+		[phoneNumber, imageClass]
+	)
+	if (rows.rows.length === 0) {
+		return { status: 'no-target', field: field }
+	}
+	const image = rows.rows[0]
+	// Two literal statements rather than an interpolated column name: `field`
+	// is internal, but keeping SQL free of string building keeps it that way.
+	// updated_at is set by hand because migration 1 attached its trigger to a
+	// table that does not exist, so images never gets one.
+	if (field === 'mileage') {
+		await pool.query(
+			'UPDATE images SET mileage = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+			[value, image.id]
+		)
+	} else {
+		await pool.query(
+			'UPDATE images SET gallons = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+			[value, image.id]
+		)
+	}
+	return {
+		status: 'ok',
+		field: field,
+		value: value,
+		previous: image[field],
+		id: image.id,
+	}
+}
+
+const HELP_TEXT =
+	'Send a photo of your gas pump and your odometer to log a fill-up. ' +
+	"To fix a reading, just text the number \u2014 e.g. '12.5' for gallons or " +
+	"'50321' for mileage."
+
+async function handleTextMessage(phoneNumber, body) {
+	const correction = parseCorrection(body)
+	if (!correction) {
+		return HELP_TEXT
+	}
+	const result = await applyCorrection(phoneNumber, correction)
+	switch (result.status) {
+		case 'ok': {
+			const previous =
+				result.previous === null || result.previous === undefined
+					? 'blank'
+					: result.previous
+			return `Updated ${result.field} to ${result.value} (was ${previous}).`
+		}
+		case 'no-target':
+			return result.field === 'gallons'
+				? "You haven't sent a pump photo yet, so there are no gallons to correct."
+				: "You haven't sent an odometer photo yet, so there is no mileage to correct."
+		case 'out-of-range':
+			return `That doesn't look like a valid ${result.field} reading.`
+		default:
+			return HELP_TEXT
+	}
+}
+
+// Twilio numbers attachments MediaUrl0..MediaUrlN and reports the count in
+// NumMedia. Only MediaUrl0 was ever read, so a message carrying both the pump
+// and the odometer silently dropped one of them.
+const MAX_MEDIA = 10
+
+function collectMediaUrls(body) {
+	const declared = Number(body.NumMedia)
+	const count =
+		Number.isFinite(declared) && declared > 0
+			? Math.min(declared, MAX_MEDIA)
+			: MAX_MEDIA
+	const urls = []
+	for (let i = 0; i < count; i++) {
+		const url = body[`MediaUrl${i}`]
+		// NumMedia is absent from hand-built payloads, so stop at the first gap
+		if (!url) {
+			break
+		}
+		urls.push(url)
+	}
+	return urls
+}
+
+async function handleTwilioWebhook(req, res) {
 	if (!process.env.SUPPRESS_WEBHOOK_FORWARDING) {
 		axios
 			.request({
@@ -85,29 +432,100 @@ app.post('/webhooks/twilio', async (req, res) => {
 	}
 	// XXX filter by mime type here for "security"
 	console.log(req.body)
-	const response = await fetchMediaWithRetry(req.body.MediaUrl0, {
-		username: TWILIO_ACCOUNT_SID,
-		password: TWILIO_API_TOKEN,
-	})
 
-	if (!response) {
-		console.error('Failed to fetch media, sending error response to user')
-		res.status(200)
-		res.setHeader('Content-Type', 'text/html')
-		res.write(`
-		<?xml version="1.0" encoding="UTF-8"?>
-		<Response>
-		    <Message>Sorry, we couldn't retrieve your image. Please try again.</Message>
-		</Response>`)
-		res.end()
+	// No image means this is a texted correction, not a fill-up photo. Handle
+	// it before the media fetch, which would otherwise burn three retries on
+	// an undefined URL and reply "couldn't retrieve your image".
+	const mediaUrls = collectMediaUrls(req.body)
+	if (mediaUrls.length === 0) {
+		sendTwiml(res, await handleTextMessage(req.body.From, req.body.Body))
 		return
 	}
 
-	const base64Image = response.data.toString('base64')
-	const image_url = `data:image/jpeg;base64,${base64Image}`
+	const images = []
+	for (const mediaUrl of mediaUrls) {
+		const response = await fetchMediaWithRetry(mediaUrl, {
+			username: TWILIO_ACCOUNT_SID,
+			password: TWILIO_API_TOKEN,
+		})
+		if (!response) {
+			// One unreadable attachment shouldn't discard the others
+			continue
+		}
+		const base64Image = response.data.toString('base64')
+		const image_url = `data:image/jpeg;base64,${base64Image}`
+		images.push({
+			image_url: image_url,
+			type: await imageExtractor.classify(image_url),
+		})
+	}
 
-	const type = await imageExtractor.classify(image_url)
-	let smsResponseMessageText = 'If you see this, something has gone wrong'
+	if (images.length === 0) {
+		console.error('Failed to fetch media, sending error response to user')
+		sendTwiml(
+			res,
+			"Sorry, we couldn't retrieve your image. Please try again."
+		)
+		return
+	}
+
+	// Both halves of a fill-up in one message. Pair these two with each other
+	// rather than letting each search the history for a partner, which could
+	// match a stale unpaired row left over from a previous fill-up.
+	const pump = images.find((image) => image.type == imageExtractor.PUMP)
+	const odometer = images.find(
+		(image) => image.type == imageExtractor.ODOMETER
+	)
+	if (pump && odometer) {
+		sendTwiml(
+			res,
+			await processBothImages(
+				req.body.From,
+				pump.image_url,
+				odometer.image_url
+			)
+		)
+		return
+	}
+
+	// Otherwise handle each attachment on its own; the last reply wins.
+	let smsResponseMessageText = ''
+	for (const image of images) {
+		smsResponseMessageText = await processSingleImage(
+			req.body.From,
+			image.type,
+			image.image_url
+		)
+	}
+	sendTwiml(res, smsResponseMessageText)
+}
+
+// A pump and an odometer in the same message are known to belong together, so
+// both rows are written up front with a shared fueling_id -- no history search,
+// and no window where one exists without the other.
+async function processBothImages(phoneNumber, pumpImageUrl, odometerImageUrl) {
+	console.log('classified as a pump and odometer pair')
+	const gallons = await imageExtractor.extractGallons(pumpImageUrl)
+	let mileage = await imageExtractor.extractMileage(odometerImageUrl)
+	mileage = Math.floor(mileage)
+	console.log('gallons', gallons, 'mileage', mileage)
+
+	const carId = await findBestMatchingCar(phoneNumber, mileage)
+	const fueling_id = crypto.randomUUID()
+	await withTransaction(async (client) => {
+		await client.query(
+			'INSERT INTO images (class, mileage, fueling_id, phone_number, car_id) VALUES ($1, $2, $3, $4, $5)',
+			['odometer', mileage, fueling_id, phoneNumber, carId]
+		)
+		await client.query(
+			'INSERT INTO images (class, gallons, fueling_id, phone_number, car_id) VALUES ($1, $2, $3, $4, $5)',
+			['pump', gallons, fueling_id, phoneNumber, carId]
+		)
+	})
+	return `Received two images at once :/. View results at https://textmpg.com/${phoneNumber}`
+}
+
+async function processSingleImage(phoneNumber, type, image_url) {
 	if (type == imageExtractor.ODOMETER) {
 		console.log('classified as odometer')
 		let mileage = await imageExtractor.extractMileage(image_url)
@@ -115,40 +533,33 @@ app.post('/webhooks/twilio', async (req, res) => {
 		console.log('mileage', mileage)
 
 		// Find the best matching car for this odometer reading
-		const carId = await findBestMatchingCar(req.body.From, mileage)
+		const carId = await findBestMatchingCar(phoneNumber, mileage)
 
 		// Check to see if there are any unbound pumps
 		const rows = await pool.query(
 			"SELECT id, car_id FROM images WHERE class = 'pump' AND fueling_id IS NULL AND phone_number = $1 ORDER BY inserted_at desc LIMIT 1",
-			[req.body.From]
+			[phoneNumber]
 		)
-		console.log(rows)
 		if (rows.rows.length == 0) {
-			// Note: insert new
-			let result = await pool.query(
+			await pool.query(
 				'INSERT INTO images (class, mileage, phone_number, car_id) VALUES ($1, $2, $3, $4)',
-				['odometer', mileage, req.body.From, carId]
+				['odometer', mileage, phoneNumber, carId]
 			)
-			console.log(result)
-			smsResponseMessageText =
-				'Thanks for the odometer pic, send the pump!'
-		} else {
-			const [{ id: pump_image_id }] = rows.rows
-			// TODO txn
-			const fueling_id = crypto.randomUUID()
-			let result = await pool.query(
+			return 'Thanks for the odometer pic, send the pump!'
+		}
+		const [{ id: pump_image_id }] = rows.rows
+		const fueling_id = crypto.randomUUID()
+		await withTransaction(async (client) => {
+			await client.query(
 				'INSERT INTO images (class, mileage, fueling_id, phone_number, car_id) VALUES ($1, $2, $3, $4, $5)',
-				['odometer', mileage, fueling_id, req.body.From, carId]
+				['odometer', mileage, fueling_id, phoneNumber, carId]
 			)
-			console.log(result)
-
-			result = await pool.query(
+			await client.query(
 				'UPDATE images SET fueling_id = $1, car_id = $2 WHERE id = $3',
 				[fueling_id, carId, pump_image_id]
 			)
-			console.log(result)
-			smsResponseMessageText = `Matched odometer with the pump, view results at https://textmpg.com/${req.body.From}`
-		}
+		})
+		return `Matched odometer with the pump, view results at https://textmpg.com/${phoneNumber}`
 	}
 
 	if (type == imageExtractor.PUMP) {
@@ -158,45 +569,32 @@ app.post('/webhooks/twilio', async (req, res) => {
 		// Check to see if there are any unbound odometers
 		const rows = await pool.query(
 			"SELECT id, car_id FROM images WHERE class = 'odometer' AND fueling_id IS NULL AND phone_number = $1 ORDER BY inserted_at desc LIMIT 1",
-			[req.body.From]
+			[phoneNumber]
 		)
-		console.log(rows)
 		if (rows.rows.length == 0) {
-			// Note: insert new
-			let result = await pool.query(
+			await pool.query(
 				'INSERT INTO images (class, gallons, phone_number) VALUES ($1, $2, $3)',
-				['pump', gallons, req.body.From]
+				['pump', gallons, phoneNumber]
 			)
-			console.log(result)
-			smsResponseMessageText =
-				'Thanks for the pump pic 😉 send the odometer!'
-		} else {
-			const [{ id: odometer_image_id, car_id: car_id }] = rows.rows
-			// TODO txn
-			const fueling_id = crypto.randomUUID()
-			let result = await pool.query(
+			return 'Thanks for the pump pic \u{1F609} send the odometer!'
+		}
+		const [{ id: odometer_image_id, car_id: car_id }] = rows.rows
+		const fueling_id = crypto.randomUUID()
+		await withTransaction(async (client) => {
+			await client.query(
 				'INSERT INTO images (class, gallons, fueling_id, car_id, phone_number) VALUES ($1, $2, $3, $4, $5)',
-				['pump', gallons, fueling_id, car_id, req.body.From]
+				['pump', gallons, fueling_id, car_id, phoneNumber]
 			)
-			console.log(result)
-
-			result = await pool.query(
+			await client.query(
 				'UPDATE images SET fueling_id = $1, car_id = $2 WHERE id = $3',
 				[fueling_id, car_id, odometer_image_id]
 			)
-			console.log(result)
-			smsResponseMessageText = `Matched pump with the odometer, view results at https://textmpg.com/${req.body.From}`
-		}
+		})
+		return `Matched pump with the odometer, view results at https://textmpg.com/${phoneNumber}`
 	}
-	res.status(200)
-	res.setHeader('Content-Type', 'text/html')
-	res.write(`
-		<?xml version="1.0" encoding="UTF-8"?>
-		<Response>
-		    <Message>${smsResponseMessageText}</Message>
-		</Response>`)
-	res.end()
-})
+
+	return "Sorry, that didn't look like a gas pump or an odometer. Please try another photo."
+}
 
 app.get('/', async (req, res) => {
 	// Sorry
@@ -229,7 +627,29 @@ app.get('/', async (req, res) => {
 	res.end()
 })
 
+// NOTE: these report pages are intentionally public -- anyone who knows a
+// number can view its fuel history. That is a deliberate product decision
+// (the SMS reply hands the recipient a plain link, with no account or login
+// to get in the way), not an oversight. Revisit only if the data model grows
+// to hold something more sensitive than mileage and gallons.
 app.get('/:phoneNumber', async (req, res) => {
+	try {
+		await renderMileageReport(req, res)
+	} catch (error) {
+		console.error('Error rendering mileage report:', error)
+		if (!res.headersSent) {
+			res.status(500)
+			res.setHeader('Content-Type', 'text/plain')
+			res.end('Sorry, something went wrong loading this report.')
+		} else {
+			// Body already streaming; all we can do is stop cleanly rather
+			// than leave the connection hanging.
+			res.end()
+		}
+	}
+})
+
+async function renderMileageReport(req, res) {
 	let phoneNumber = req.params.phoneNumber || ''
 	phoneNumber = phoneNumber.replace(/\D/g, '')
 	if (phoneNumber == '') {
@@ -274,14 +694,35 @@ app.get('/:phoneNumber', async (req, res) => {
 			}
 			fuelingObj[image.fueling_id].push(image)
 		}
-		const fuelings = Object.values(fuelingObj).map(([image1, image2]) => {
-			return {
-				mileage: image1.mileage || image2.mileage,
-				gallons: image1.gallons || image2.gallons,
-				inserted_at: image1.inserted_at || image2.inserted_at,
-				type: 'fueling',
+		// A fueling is normally two rows (pump + odometer), but a write that
+		// failed before transactions were introduced can leave a single
+		// orphaned row. Destructuring a pair here used to throw and take the
+		// whole process down, so read the group defensively and skip any
+		// fueling that can't produce an MPG figure.
+		const fuelings = []
+		for (const [fuelingId, images] of Object.entries(fuelingObj)) {
+			const firstNonNull = (field) => {
+				const match = images.find(
+					(image) =>
+						image[field] !== null && image[field] !== undefined
+				)
+				return match ? match[field] : null
 			}
-		})
+			const mileage = firstNonNull('mileage')
+			const gallons = firstNonNull('gallons')
+			if (mileage === null || gallons === null) {
+				console.warn(
+					`Skipping incomplete fueling ${fuelingId}: mileage=${mileage} gallons=${gallons}`
+				)
+				continue
+			}
+			fuelings.push({
+				mileage: mileage,
+				gallons: gallons,
+				inserted_at: firstNonNull('inserted_at'),
+				type: 'fueling',
+			})
+		}
 		fuelings.sort((f1, f2) => f1.mileage - f2.mileage)
 
 		// Calculate segments + mpg per segment for this car
@@ -421,7 +862,7 @@ app.get('/:phoneNumber', async (req, res) => {
 
 	res.write('</body></html>')
 	res.end()
-})
+}
 
 // Only start server if this file is run directly (not imported for testing)
 if (require.main === module) {
@@ -477,7 +918,6 @@ function formatPhoneNumber(phoneNumberString) {
 	return null
 }
 
-
 async function findBestMatchingCar(phoneNumber, newMileage) {
 	// Get all cars for this phone number
 	const carsResult = await pool.query(
@@ -530,6 +970,8 @@ async function findBestMatchingCar(phoneNumber, newMileage) {
 module.exports = {
 	app,
 	findBestMatchingCar,
+	parseCorrection,
+	inferField,
 	capitalize,
 	numberWithCommas,
 	formatPhoneNumber,

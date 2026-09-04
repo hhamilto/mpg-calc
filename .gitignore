@@ -1,3 +1,8 @@
 node_modules
 server.tgz
 tmp/*.sql
+
+# Filled-in service secrets; only the .example template belongs in git
+secrets.env
+*.env
+!*.env.example
