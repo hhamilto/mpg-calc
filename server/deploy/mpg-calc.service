@@ -1,0 +1,74 @@
+# textMPG systemd unit.
+#
+# Install:
+#   sudo cp server/deploy/mpg-calc.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mpg-calc.service
+#
+# Secrets live in /etc/mpg-calc/secrets.env (see mpg-calc.env.example), NOT here:
+# this file is in git and world-readable in /etc/systemd/system.
+
+[Unit]
+Description=textMPG - track gas mileage over SMS/MMS
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+# Keep restarting instead of giving up after systemd's default 5-starts-in-10s.
+# This masks the crash-on-unhandled-rejection bugs rather than fixing them --
+# see the audit findings on findBestMatchingCar and orphaned fueling rows.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mpgcalc
+Group=mpgcalc
+WorkingDirectory=/opt/mpg-calc/server
+# node must sit outside /root: nvm's tree is mode 700, so an unprivileged
+# User= cannot execute it. See notes.md for relocating it to /opt/node.
+# Deliberately version-agnostic -- an nvm upgrade must not silently change
+# which binary this unit runs. No bash/npm wrapper either, so systemd
+# supervises and signals the node process directly.
+ExecStart=/opt/node/bin/node index.js
+Restart=always
+RestartSec=2
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mpg-calc
+
+# --- Non-secret config -------------------------------------------------------
+Environment=NODE_ENV=production
+
+# The exact base URL Twilio is configured to POST to -- the api. host, NOT the
+# apex textmpg.com that serves the report pages. Twilio signs the URL string it
+# requested; any difference in scheme, host or port fails every signature.
+# Must stay in sync with the webhook URL in the Twilio console.
+Environment=TWILIO_WEBHOOK_BASE_URL=https://api.textmpg.com
+
+# Any non-empty value disables the ngrok dev-tunnel forwarding, which is
+# otherwise ON by default and ships every inbound phone number off-site.
+Environment=SUPPRESS_WEBHOOK_FORWARDING=1
+
+# --- Secrets -----------------------------------------------------------------
+# systemd reads this as root before dropping to User=, so 0600 root:root is
+# correct and keeps it unreadable by the service account itself.
+EnvironmentFile=/etc/mpg-calc/secrets.env
+
+# --- Hardening ---------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+# NB: do NOT add MemoryDenyWriteExecute -- it breaks V8's JIT and node won't start.
+
+[Install]
+WantedBy=multi-user.target
