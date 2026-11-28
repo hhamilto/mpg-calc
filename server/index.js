@@ -8,6 +8,9 @@ const crypto = require('crypto')
 const imageExtractor = require('./image-extractor.js')
 
 const PORT = 8002
+// Loopback only: nginx terminates TLS and proxies here. Binding all interfaces
+// would serve the app over plain HTTP to anyone who can reach the port.
+const HOST = '127.0.0.1'
 
 const TWILIO_ACCOUNT_SID = 'AC826d0de709f5a8b8aabd6ecc1b7d1ec6'
 const TWILIO_API_TOKEN =
@@ -866,11 +869,11 @@ async function renderMileageReport(req, res) {
 
 // Only start server if this file is run directly (not imported for testing)
 if (require.main === module) {
-	app.listen(PORT, (err) => {
+	app.listen(PORT, HOST, (err) => {
 		if (err) {
 			throw err
 		}
-		console.log('listening on ' + PORT)
+		console.log(`listening on ${HOST}:${PORT}`)
 	})
 }
 
